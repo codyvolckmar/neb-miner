@@ -34,6 +34,7 @@ It runs in parallel over SSH key auth. The panel is streamed from this directory
 | `--status [lines]` | State, pool, per-GPU hashrate/temp/power/shares, log tail |
 | `--preflight` | Checks the binary, the CUDA/NVML libs, GPUs (sm 7.5+), the driver (warns below 580), and the wallet |
 | `--start` / `--stop` / `--restart` | Headless control |
+| `--ensure` | Start only if configured and not running. Used by the login hook and as a pod start command |
 | `--install` | Download and verify suprminer and the dataset |
 | `--selftest` | suprminer `--neb-test`: GPU-vs-CPU result check on both datasets plus a benchmark. The miner must be stopped. |
 | `--autostart on\|off` | `@reboot` cron entry. Most containers don't run cron, so use the pod's start command instead. |
@@ -59,6 +60,8 @@ If you set an env var explicitly, it overrides `miner.conf`, so you can redeploy
   - After `FAILBACK` seconds on a backup (default 1800), it goes back to the primary.
 - **Stop.** Sends SIGINT first. That is suprminer's clean shutdown, which submits shares already found. It then sends SIGKILL and sweeps strays, including orphaned supervisors.
 - **Status.** Reads suprminer's ccminer-style API (`summary`, `threads`) on `127.0.0.1:4068` and shows one line per GPU. A card at 0 H/s is marked `<-- NOT HASHING`. States are `RUNNING`, `CRASH LOOPING` (supervisor up, no miner; shows the last error) and `STOPPED`.
+- **Survives SSH drops.** The supervisor runs in its own session with SIGHUP ignored. On full-systemd hosts it runs as a transient `neb-miner` system service, outside the SSH session, so logind's session cleanup can't kill it. If a run ends without a stop request, the next start logs why: **POD RESTARTED** (with times) or **KILLED** (OOM, session cleanup or a manual kill).
+- **Resumes on login.** `install.sh` adds `neb-miner --ensure` to `/root/.bashrc`, so a pod that restarted while you were away resumes mining the moment you SSH back in. Opt out with `NEB_NO_LOGIN_HOOK=1`. For restarts with nobody logging in, set the pod's start command to `neb-miner --ensure`.
 - **No procps needed.** Process checks read `/proc` directly.
 
 Hashrate swings a lot between blocks: Kepler (even heights) and TESS (odd heights) differ 10–20× on the same card. Compare earnings on the pool, not by MH/s.

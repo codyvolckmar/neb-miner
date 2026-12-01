@@ -43,6 +43,14 @@ main() {   # wrapped so a truncated download never runs half a script
   $SUDO env ${NEB_MINER_DIR:+NEB_MINER_DIR="$NEB_MINER_DIR"} ${NEB_WALLET:+NEB_WALLET="$NEB_WALLET"} \
     ${NEB_WORKER:+NEB_WORKER="$NEB_WORKER"} ${NEB_POOLS:+NEB_POOLS="$NEB_POOLS"} "$dest" --install
 
+  # Login hook: every SSH login restarts mining if it is down (container restarts kill everything,
+  # and cron/systemd usually do not exist in pods). Opt out with NEB_NO_LOGIN_HOOK=1.
+  if [ -z "${NEB_NO_LOGIN_HOOK:-}" ] && [ "$(id -u)" -eq 0 ] && [ -w /root ]; then
+    local hook='command -v neb-miner >/dev/null 2>&1 && neb-miner --ensure 2>&1 | sed "s/^/[neb-miner] /"   # neb-miner login hook'
+    grep -qF 'neb-miner login hook' /root/.bashrc 2>/dev/null \
+      || { printf '\n%s\n' "$hook" >> /root/.bashrc; echo "==> Login hook added to /root/.bashrc (mining resumes on every SSH login)"; }
+  fi
+
   local run=("$SUDO" env ${NEB_MINER_DIR:+NEB_MINER_DIR="$NEB_MINER_DIR"} "$dest")
   [ -z "$SUDO" ] && run=(env ${NEB_MINER_DIR:+NEB_MINER_DIR="$NEB_MINER_DIR"} "$dest")
   if [ -n "${NEB_WALLET:-}" ] && "${run[@]}" --preflight >/dev/null 2>&1; then

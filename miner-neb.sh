@@ -212,6 +212,7 @@ write_supervisor() {
       "$DIR" "$DIR" "$CONF" "$BIN" "$LOGFILE" "$LANES"
     cat <<'EOF'
 export CUDA_DEVICE_ORDER=PCI_BUS_ID NO_COLOR=1   # GPU indices match nvidia-smi; plain-text log
+trap '' HUP      # a dropped SSH session must never stop mining (inherited by lanes and miners)
 log() { echo "[$(date -u '+%FT%TZ') SUPERVISOR${tag:+ $tag}] $*" >> "$LOGFILE"; }
 api_acc() {
   timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1 && printf summary >&3 && cat <&3" 2>/dev/null \
@@ -227,7 +228,7 @@ lane() {   # lane <name> <gpu|all> <api port> <user>
     for _ in 1 2 3 4 5 6 7 8; do kill -0 "$child" 2>/dev/null || break; sleep 1; done
     kill -KILL "$child" 2>/dev/null; wait "$child" 2>/dev/null
   }
-  trap 'stop_child; rm -f "$DIR/miner.$L.pid"; exit 0' TERM INT HUP
+  trap 'stop_child; rm -f "$DIR/miner.$L.pid"; exit 0' TERM INT
   while true; do
     . "$CONF"
     IFS=',' read -ra P <<< "$POOLS"; local n=${#P[@]}
@@ -249,7 +250,8 @@ lane() {   # lane <name> <gpu|all> <api port> <user>
     start=$(date +%s); last_change=$start
     while kill -0 "$child" 2>/dev/null; do
       sleep 15 & wait $!
-      now=$(date +%s); a=$(api_acc "$port")
+      now=$(date +%s); echo "$now" > "$DIR/heartbeat"   # last proof of life, for crash post-mortems
+      a=$(api_acc "$port")
       if [[ "$a" =~ ^[0-9]+$ ]] && (( a > last_acc )); then last_acc=$a; last_change=$now; fi
       # stall check only once the API has answered with a share count, so an API format change cannot cause restart loops
       if (( STALL > 0 && last_acc >= 0 && now - last_change > STALL )); then reason="stall"; break; fi
@@ -288,7 +290,8 @@ log "starting $(wc -l < "$LANES") lane(s): $(awk '{printf "%s%s", (NR > 1 ? ", "
 
 pids=()
 while read -r L gpu port user; do lane "$L" "$gpu" "$port" "$user" & pids+=($!); done < "$LANES"
-trap 'log "stop requested"; kill -TERM "${pids[@]}" 2>/dev/null; wait; rm -f "$LANES"; exit 0' TERM INT HUP
+trap 'log "stop requested"; date +%s > "$DIR/clean.stop"; kill -TERM "${pids[@]}" 2>/dev/null; wait; rm -f "$LANES"; exit 0' TERM INT
+rm -f "$DIR/clean.stop"; date +%s > "$DIR/heartbeat"
 wait
 EOF
   } > "$SUPERVISOR"
@@ -300,14 +303,47 @@ start_core() {
     exec 9> "$DIR/.start.lock"; flock -w 10 9 || return 1
   fi
   is_running && return 0
+  postmortem
   write_supervisor
-  setsid nohup "$SUPERVISOR" >> "$SUPOUT" 2>&1 < /dev/null 9>&- &
-  echo $! > "$PIDFILE"; date +%s > "$DIR/supervisor.started"
+  if [ "$(cat /proc/1/comm 2>/dev/null)" = systemd ] && [ "$(id -u)" -eq 0 ] && command -v systemd-run >/dev/null 2>&1; then
+    # Full systemd host (VM-style pod): run as a transient system service, outside the SSH
+    # session's cgroup, so logind's session cleanup cannot kill it when the connection drops.
+    systemctl reset-failed neb-miner.service >/dev/null 2>&1
+    systemd-run --quiet --collect --unit=neb-miner -p KillMode=control-group \
+      -p StandardOutput="append:$SUPOUT" -p StandardError="append:$SUPOUT" "$SUPERVISOR" 9>&- \
+      || { echo "systemd-run failed - falling back to setsid" >&2; setsid nohup "$SUPERVISOR" >> "$SUPOUT" 2>&1 < /dev/null 9>&- & }
+    sleep 1; rm -f "$PIDFILE"
+  else   # container: a new session, detached from the terminal, HUP ignored
+    setsid nohup "$SUPERVISOR" >> "$SUPOUT" 2>&1 < /dev/null 9>&- &
+    echo $! > "$PIDFILE"
+  fi
+  date +%s > "$DIR/supervisor.started"
   sleep 3
   is_running
 }
+container_started() {   # epoch when PID 1 (the pod/container) started
+  local bt st hz; bt=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null); hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+  st=$(awk '{print $22}' /proc/1/stat 2>/dev/null)
+  [[ "$bt" =~ ^[0-9]+$ && "$st" =~ ^[0-9]+$ ]] && echo $(( bt + st / hz ))
+}
+postmortem() {   # the last run ended without a stop request: say how, once
+  local hb cs msg; hb=$(cat "$DIR/heartbeat" 2>/dev/null) || return 0
+  [[ "$hb" =~ ^[0-9]+$ ]] || return 0
+  [ -f "$DIR/clean.stop" ] && { rm -f "$DIR/heartbeat"; return 0; }
+  cs=$(container_started)
+  if [[ "$cs" =~ ^[0-9]+$ ]] && (( cs > hb )); then
+    msg="previous run did not stop cleanly: the POD/CONTAINER RESTARTED at $(date -u -d "@$cs" '+%F %T')Z (miner last alive $(date -u -d "@$hb" '+%F %T')Z). Mining cannot survive that - check host memory (12 miner processes may OOM a small pod; try PER_GPU=0) and set the pod start command to: neb-miner --ensure"
+  else
+    msg="previous run did not stop cleanly: the supervisor was KILLED around $(date -u -d "@$hb" '+%F %T')Z while the pod stayed up (SSH-session cleanup, OOM killer, or a manual kill). It is now started outside the SSH session where the host allows it."
+  fi
+  echo "[$(date -u '+%FT%TZ') SUPERVISOR] $msg" >> "$LOGFILE"
+  echo "note: $msg" >&2
+  rm -f "$DIR/heartbeat"
+}
 stop_core() {
   local p m
+  date +%s > "$DIR/clean.stop"
+  systemctl stop neb-miner.service >/dev/null 2>&1
   for p in $(supervisor_pid; pids_like "$SUPERVISOR"); do
     kill -TERM "$p" 2>/dev/null
     for _ in $(seq 1 12); do pid_alive "$p" || break; sleep 1; done
@@ -545,6 +581,10 @@ case "${1:-}" in
   --start)     cli_start; exit $? ;;
   --stop)      stop_core; echo stopped; exit 0 ;;
   --restart)   stop_core; cli_start; exit $? ;;
+  --ensure)    # quiet: start only if configured and not running (login hook / pod start command)
+               is_running && exit 0
+               [ -x "$BIN" ] && [[ "$WALLET" == neb1* ]] || exit 0
+               cli_start; exit $? ;;
   --install)   install_core; exit $? ;;
   --selftest)  selftest; exit $? ;;
   --autostart) autostart "${2:-on}"; exit $? ;;
@@ -554,6 +594,7 @@ neb-miner                         interactive menu (whiptail)
   --status [lines]                one-shot status + log tail
   --preflight                     check binary, NVIDIA driver/libs, GPUs, wallet
   --start | --stop | --restart    headless control
+  --ensure                        start only if configured and not running (login hook / pod start command)
   --install                       download + SHA-256 verify suprminer $VERSION and the dataset
   --selftest                      GPU-vs-CPU NEB check + benchmark (miner must be stopped)
   --autostart on|off              @reboot cron entry
